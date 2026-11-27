@@ -6,6 +6,7 @@ from sqlalchemy.orm import Session
 
 from app.presenters import format_listing
 from app.recommendations import Requirements, has_search_preferences, parse_requirements, rank_listings, search_listings
+from app.rag import retrieve_relevant_cars
 from app.schemas import AssistantRequest, AssistantResponse
 
 
@@ -13,12 +14,12 @@ SEARCH_TOOL = {
     "type": "function",
     "function": {
         "name": "search_vehicles",
-        "description": "Search the sample car database. Convert budgets to full currency units: INR 20 lakh is 2000000, and USD 35k is 35000. Use the selected country and leave unknown filters null.",
+        "description": "Search the Indian sample car database. Convert budgets to full INR units, such as INR 20 lakh to 2000000. Use country IN and currency INR, and leave unknown filters null.",
         "parameters": {
             "type": "object",
             "properties": {
-                "country_code": {"type": ["string", "null"], "description": "ISO market code: IN or US"},
-                "currency_code": {"type": ["string", "null"], "description": "INR for India or USD for the United States"},
+                "country_code": {"type": ["string", "null"], "description": "Use IN for the Indian catalog"},
+                "currency_code": {"type": ["string", "null"], "description": "Use INR for the Indian catalog"},
                 "max_budget": {"type": ["number", "null"], "description": "Maximum price in full currency units, not lakh shorthand"},
                 "transmission": {"type": ["string", "null"], "description": "Requested transmission, such as Automatic or Manual"},
                 "body_style": {"type": ["string", "null"], "description": "Requested body style, such as SUV, Sedan, or Hatchback"},
@@ -102,7 +103,7 @@ def ask_assistant(db: Session, request: AssistantRequest) -> AssistantResponse:
         messages = [
             {
                 "role": "system",
-                "content": f"You help people choose a car. Use the search_vehicles tool before recommending anything. Use recent conversation messages to understand follow-up requests. Search only the selected market ({request.country_code}). For each car, explain why it fits by referring to its returned match reasons and values. Keep the answer concise and conversational. Only state details explicitly present in the tool results. Do not add general knowledge, reputation claims, features, availability, or reasons that are not in those results. If a listing is marked as a sample, call it an illustrative sample listing. If the database returns no cars, say there were no results in this sample catalog, not that no cars exist in the market. If the user gave no preferences, say the results are only sorted by sample price and ask one useful follow-up question.",
+                "content": f"You help people choose a car in India. Use the search_vehicles tool before recommending anything. Use recent conversation messages to understand follow-up requests. Search the Indian catalog in INR. The tool results include SQL matches and semantically retrieved catalog context. Recommend only cars in the SQL matches. Use the retrieved catalog context and match reasons to explain relevant details. Keep the answer concise and conversational. Only state details explicitly present in the tool results. Do not add general knowledge, reputation claims, features, availability, or reasons that are not in those results. If a listing is marked as a sample, call it an illustrative sample listing. If the database returns no cars, say there were no results in this sample catalog, not that no cars exist in the market. If the user gave no preferences, say the results are only sorted by sample price and ask one useful follow-up question.",
             }
         ]
         messages.extend(turn.model_dump() for turn in request.history[-8:])
@@ -130,7 +131,36 @@ def ask_assistant(db: Session, request: AssistantRequest) -> AssistantResponse:
         tool_call = tool_calls[0]
         arguments = json.loads(tool_call.function.arguments)
         requirements = merge_tool_requirements(arguments, request)
-        items = find_matching_vehicles(db, requirements)
+        candidates = search_listings(db, requirements)
+        ranked = rank_listings(candidates, requirements)
+        ranked_by_id = {
+            listing.id: (listing, score, reasons)
+            for listing, score, reasons in ranked
+        }
+        previous_requests = [turn.content for turn in request.history if turn.role == "user"][-3:]
+        retrieval_query = " ".join(previous_requests + [request.message])
+        try:
+            retrieved_context = retrieve_relevant_cars(
+                db,
+                retrieval_query,
+                [listing.id for listing in candidates],
+                request.country_code,
+                provider,
+                limit=6,
+            )
+        except Exception:
+            logger.exception("Semantic retrieval failed; continuing with SQL search results")
+            retrieved_context = []
+        if retrieved_context:
+            items = [
+                format_listing(*ranked_by_id[record["listing_id"]])
+                for record in retrieved_context
+            ]
+        else:
+            items = [
+                format_listing(listing, score, reasons)
+                for listing, score, reasons in ranked[:6]
+            ]
         tool_results = [
             {
                 "car": f"{item.vehicle.model_year} {item.vehicle.make} {item.vehicle.model}",
@@ -149,7 +179,10 @@ def ask_assistant(db: Session, request: AssistantRequest) -> AssistantResponse:
         messages.append({
             "role": "tool",
             "tool_call_id": tool_call.id,
-            "content": json.dumps(tool_results),
+            "content": json.dumps({
+                "sql_matches": tool_results,
+                "retrieved_catalog_context": retrieved_context,
+            }),
         })
         final_reply = client.chat.completions.create(
             model=model,
